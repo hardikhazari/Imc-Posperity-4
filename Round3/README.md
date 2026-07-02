@@ -1,38 +1,36 @@
-# Round 3: Regime Detection & Lead-Lag Arbitrage
+# Round 3: Hybrid Market Making & Options Pricing (Smile Fits)
 
-Round 3 introduced complex interactions between multiple asset classes, pushing us to develop cross-asset lead-lag signals and dynamic, regime-aware market making strategies.
+Round 3 required a massive scaling of complexity, managing both underlying assets (`HYDROGEL_PACK`, `VELVETFRUIT_EXTRACT`) and a full chain of Call Options (`VEV_4000` to `VEV_6500`). 
 
 ## 1. Objective
-To trade **Hydrogel Pack (HGP)** by extracting signals from the **Velvetfruit Extract (VFE)** order book, while avoiding being run over by "informed" institutional market orders.
+Develop a hybrid "Sleeve" architecture where different algorithms (Market Makers, Takers, and Options Pricers) are run simultaneously, overlapping and overriding each other to extract edge from different market microstructures.
 
-## 2. Exploratory Data Analysis (EDA)
-- **VFE as a Leader**: Time-series cross-correlation analysis demonstrated that VFE micro-price movements preceded HGP movements by several ticks, particularly during low-volatility regimes.
-- **Informed Trading**: The dataset contained hidden market events driven by large institutional trades (identified in the `market_trades` feed as distinct sizes, e.g., lot size of 2). These trades almost always signaled a structural shift in the fair value.
-- **Regime Volatility**: The market exhibited two distinct phases: high-volatility "Trend" days and low-volatility "Range" days.
+## 2. Architecture: The 4 Sleeves
 
-## 3. Alpha / Hypothesis
-**Regime-Dependent Lead-Lag Arbitrage**
-When the market is ranging, sudden jumps in the VFE order book offer a deterministic directional edge on HGP. We aggressively take liquidity to reach the maximum position limit. 
+The `Trader` is built using a composable overlay architecture:
 
-**Adverse Selection Protection via Informed Trade Tracking**
-If an institutional trade hits the book at a price exceeding the historical maximum/minimum, and the Order Book Imbalance (OBI) confirms the pressure, we "tag along" with the institutional flow rather than being run over trying to market-make against it.
+### Sleeve A: Base Market Making
+For the underlying assets, we deploy a standard 3-phase (Take, Clear, Make) Market Maker.
+- **HGP (Hydrogel)** uses a `Wall-Mid` fair value calculation. It looks deep into the book to find the largest liquidity walls, providing stability against micro-noise.
+- **VFE (Velvetfruit)** uses a `Volume-Adjusted Mid Price (VAMP)`. This microprice leans away from large resting orders to avoid adverse selection.
 
-## 4. Strategy Implementation
+### Sleeve B: ITM Options Taker
+Deep In-The-Money (ITM) options (`VEV_4000` to `VEV_5300`) exhibit strong directional correlation with the underlying VFE. 
+- We maintain a very slow Exponential Moving Average (EMA).
+- We do *not* provide passive liquidity here. Instead, we aggressively cross the spread whenever the market price deviates significantly from our EMA (Dynamic Edge = `max(14, spread * 1.5)`).
 
-The strategy operates sequentially:
-1. **Calibration (Regime Detection)**: Calculates rolling volatility over 500 ticks. `Vol > 8` categorizes the market as `TREND`, adjusting quoting behavior drastically.
-2. **Directional Taker Logic**:
-   - **Signal A (Informed Flow)**: If `trade.quantity == 2` breaks the rolling max/min, we max out our position (`target_pos = +/- LIMIT`) in the direction of the flow.
-   - **Signal B (VFE Lag)**: If VFE mid-price shifts by `> 5` ticks and `OBI` confirms, we immediately take maximum position in HGP.
-3. **Adaptive Market Making**:
-   - Calculates a `fair_value` based on an Exponential Moving Average (EMA).
-   - If `TREND`: Implements quadratic inventory penalization. Quotes are kept wide (`edge = 6`) with small sizes (`m_size = 60`) to avoid inventory buildup.
-   - If `RANGE`: Implements linear inventory penalization. Quotes are tight (`edge = 4`) and aggressive (`m_size = 120`) to maximize spread capture volume.
+### Sleeve C: OTM Options Volatility Smile
+Out-of-The-Money (OTM) options (`VEV_5400`, `VEV_5500`) require proper stochastic pricing.
+1. We extract the Implied Volatility (IV) for all strikes using a custom Bisection Search algorithm on our Black-Scholes pricing function.
+2. We fit a quadratic "Volatility Smile" curve (`y = ax^2 + bx + c`) across the chain using Gaussian Elimination Least Squares.
+3. We then price the OTM options using this fitted volatility. If the market drifts 3.5 standard deviations away from our fitted price, we aggressively take liquidity.
 
-## 5. Technical Highlights
-- **Dynamic Quoting**: Unlike previous rounds where quotes were static relative to the wall, Round 3 employs a full inventory-dependent reservation price model (similar to Avellaneda-Stoikov).
-- **Online Variance Calculation**: Calculates continuous variance over a rolling list maintained in JSON persistence memory without leaking bounds.
+### Sleeve D: HGP Trend Fade Overlay
+To protect our HGP market maker from toxic trend-following flow, we calculate a MACD-style divergence (Fast 50-tick EMA vs Slow 500-tick EMA).
+- If the divergence exceeds a 15-tick threshold, the market is overextended.
+- We suspend passive quoting and aggressively FADE the trend (selling into pumps, buying into dumps) targeting a 150 inventory position.
 
-## 6. Code Architecture
-- The logic flow is cleanly segmented into **State Retrieval**, **Calibration**, **Taker Logic**, **Market Maker Logic**, and **Persistence**. 
-- See `strategy.py` for the highly compact, unified single-pass evaluation.
+## 3. Technical Highlights
+- **Custom Black-Scholes**: Engineered a lightweight, zero-dependency theoretical options pricer.
+- **Matrix Math in pure Python**: Implemented a 3x3 Gaussian elimination solver from scratch to fit the volatility smile dynamically.
+- **Overlay Priority**: Executed serially, the Trend Fade overlay can override the Base Market Maker's passive orders with aggressive directional bets.
